@@ -133,6 +133,17 @@ RestartSec=10s
 WantedBy=multi-user.target
 '
 
+# The NVIDIA kernel module and the driver's user space must be the same
+# version, and a new module only loads at boot. Updating either while the VM
+# runs breaks the GPU until it reboots, so unattended upgrades leave the kernel
+# and the driver alone; a manual apt upgrade and reboot moves them together.
+UNATTENDED_UPGRADES='Unattended-Upgrade::Package-Blacklist {
+    "linux-(image|modules|headers|generic|virtual)";
+    "nvidia-";
+    "libnvidia-";
+};
+'
+
 qemu-img convert -f qcow2 -O raw "$IMG_NAME" work.raw
 rm "$IMG_NAME"
 qemu-img resize -f raw work.raw 16G
@@ -173,11 +184,18 @@ chroot "$ROOT_DIR" apt-get update --error-on=any
 chroot "$ROOT_DIR" apt-get install -y --no-install-recommends \
   datacenter-gpu-manager-4-core datacenter-gpu-manager-4-proprietary \
   "datacenter-gpu-manager-exporter=$DCGM_EXPORTER_VERSION"
-chroot "$ROOT_DIR" apt-mark hold datacenter-gpu-manager-exporter
+# The exporter is built against one DCGM release: hold DCGM and the exporter
+# together, so that an apt upgrade cannot move one without the other.
+# shellcheck disable=SC2016 # ${...} is dpkg-query's format, not the shell's
+chroot "$ROOT_DIR" dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
+  'datacenter-gpu-manager*' 'libdcgm*' dcgmi nv-hostengine |
+  awk '$1 == "ii" { print $2 }' >dcgm-packages
+chroot "$ROOT_DIR" xargs apt-mark hold <dcgm-packages
 install -m 755 vmagent-prod "$ROOT_DIR/usr/local/bin/vmagent"
 mkdir -p "$ROOT_DIR/etc/vmagent"
 printf '%s' "$VMAGENT_SCRAPE" >"$ROOT_DIR/etc/vmagent/scrape.yml"
 printf '%s' "$VMAGENT_UNIT" >"$ROOT_DIR/etc/systemd/system/vmagent.service"
+printf '%s' "$UNATTENDED_UPGRADES" >"$ROOT_DIR/etc/apt/apt.conf.d/51nvidia-unattended-upgrades"
 chroot "$ROOT_DIR" useradd --system --no-create-home --shell /usr/sbin/nologin vmagent
 chroot "$ROOT_DIR" systemctl enable nvidia-dcgm.service nvidia-dcgm-exporter.service vmagent.service
 chroot "$ROOT_DIR" apt-get clean
