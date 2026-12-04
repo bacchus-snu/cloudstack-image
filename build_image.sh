@@ -191,10 +191,23 @@ sync --file-system "$ROOT_DIR"
 fstrim "$ROOT_DIR"
 umount -R "$ROOT_DIR"
 losetup --detach "$LOOP_DEVICE"
+# Something on the runner can keep the filesystem mounted past umount, so the
+# loop device stays and the filesystem is never cleanly unmounted.
+if losetup "$LOOP_DEVICE" >/dev/null 2>&1; then
+  echo "warning: $LOOP_DEVICE is still in use after unmounting; held by:" >&2
+  grep -l "${LOOP_DEVICE#/dev/}p" /proc/[0-9]*/mountinfo 2>/dev/null |
+    while read -r info; do
+      pid=${info#/proc/}
+      pid=${pid%/mountinfo}
+      echo "  $pid $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" >&2
+    done || true
+fi
 LOOP_DEVICE=
 
 # Read the finished disk afresh and check that the files we wrote reached it.
-LOOP_DEVICE=$(losetup --find --show --partscan --read-only "$WORK_DIR/work.raw")
+# The device is writable so that ext4 can replay its journal if it was not
+# cleanly unmounted; the filesystem itself is mounted read-only.
+LOOP_DEVICE=$(losetup --find --show --partscan "$WORK_DIR/work.raw")
 udevadm settle --timeout=30
 mount -o ro "${LOOP_DEVICE}p1" "$ROOT_DIR"
 for file in usr/local/bin/vmagent etc/vmagent/scrape.yml etc/systemd/system/vmagent.service; do
