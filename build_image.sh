@@ -185,8 +185,26 @@ chroot "$ROOT_DIR" cloud-init clean --logs
 truncate -s 0 "$ROOT_DIR/etc/machine-id"
 rm "$ROOT_DIR/usr/sbin/policy-rc.d" "$ROOT_DIR/etc/resolv.conf"
 cp -a resolv.conf "$ROOT_DIR/etc/resolv.conf"
+# Files written above without fsync (vmagent, its config and unit) may still be
+# only in the page cache; unmounting alone has left them empty in the image.
+sync --file-system "$ROOT_DIR"
 fstrim "$ROOT_DIR"
 umount -R "$ROOT_DIR"
+losetup --detach "$LOOP_DEVICE"
+LOOP_DEVICE=
+
+# Read the finished disk afresh and check that the files we wrote reached it.
+LOOP_DEVICE=$(losetup --find --show --partscan --read-only "$WORK_DIR/work.raw")
+udevadm settle --timeout=30
+mount -o ro "${LOOP_DEVICE}p1" "$ROOT_DIR"
+for file in usr/local/bin/vmagent etc/vmagent/scrape.yml etc/systemd/system/vmagent.service; do
+  if [[ ! -s $ROOT_DIR/$file ]]; then
+    echo "/$file is empty in the image" >&2
+    exit 1
+  fi
+done
+cmp vmagent-prod "$ROOT_DIR/usr/local/bin/vmagent"
+umount "$ROOT_DIR"
 losetup --detach "$LOOP_DEVICE"
 LOOP_DEVICE=
 
