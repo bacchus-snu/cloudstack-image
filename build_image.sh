@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Mount the image in a mount namespace of our own. Otherwise the mounts
+# propagate into the private namespaces of running services (systemd-logind,
+# chronyd, ...), unmounting here leaves them mounted there, and the filesystem
+# is never cleanly unmounted or written out before the image is converted.
+if [[ -z ${BUILD_IMAGE_NAMESPACE:-} ]]; then
+  exec env BUILD_IMAGE_NAMESPACE=1 unshare --mount --propagation private "$0" "$@"
+fi
+
 CUDA_KEYRING=cuda-keyring_1.1-1_all.deb
 DCGM_EXPORTER_VERSION=4.8.4.3955-1
 VMAGENT_VERSION=v1.156.0
@@ -191,8 +199,7 @@ sync --file-system "$ROOT_DIR"
 fstrim "$ROOT_DIR"
 umount -R "$ROOT_DIR"
 losetup --detach "$LOOP_DEVICE"
-# Something on the runner can keep the filesystem mounted past umount, so the
-# loop device stays and the filesystem is never cleanly unmounted.
+# The loop device stays while anything still has the filesystem mounted.
 if losetup "$LOOP_DEVICE" >/dev/null 2>&1; then
   echo "warning: $LOOP_DEVICE is still in use after unmounting; held by:" >&2
   grep -l "${LOOP_DEVICE#/dev/}p" /proc/[0-9]*/mountinfo 2>/dev/null |
