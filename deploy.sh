@@ -19,8 +19,16 @@ case "$PROFILE" in
     ;;
 esac
 
+UBUNTU_RELEASES_URL=https://cloud-images.ubuntu.com/releases/resolute
+if [[ -z ${SOURCE_URL:-} ]]; then
+  LATEST_RELEASE=$(curl -fsSL "$UBUNTU_RELEASES_URL/" | grep -oE 'release-[0-9]{8}' | sort -u | tail -n 1)
+  : "${LATEST_RELEASE:?Failed to find the latest Ubuntu 26.04 release directory}"
+  SOURCE_URL="$UBUNTU_RELEASES_URL/$LATEST_RELEASE/ubuntu-26.04-server-cloudimg-amd64.img"
+fi
+echo "Using base image: $SOURCE_URL"
+
 ./build_image.sh \
-  --source https://cloud-images.ubuntu.com/releases/resolute/release-20261108/ubuntu-26.04-server-cloudimg-amd64.img \
+  --source "$SOURCE_URL" \
   --dest "$DEST" \
   --driver "$DRIVER" \
   --driver-flavor "$DRIVER_FLAVOR" \

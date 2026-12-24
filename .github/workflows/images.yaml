@@ -14,6 +14,9 @@ on:
       - build_image.sh
       - deploy.sh
       - publish.py
+  schedule:
+    # Weekly rebuild: Monday 03:00 KST (Sunday 18:00 UTC)
+    - cron: '0 18 * * 0'
   workflow_dispatch:
     inputs:
       cleanup_only:
@@ -109,4 +112,4 @@ jobs:
           if [ "$CLEANUP_ONLY" != true ]; then
             python3 publish.py catalog out
           fi
-          python3 publish.py prune --apply
+          python3 publish.py prune --apply --keep 3
