@@ -11,6 +11,7 @@ from pathlib import Path
 
 BUCKET = os.environ["S3_BUCKET"]
 PUBLIC_URL = os.environ["PUBLIC_URL"].rstrip("/")
+DEFAULT_KEEP_BUILDS = 3
 for variable in (
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -96,8 +97,39 @@ def publish_catalog(directory):
         )
 
 
-def prune_images(apply):
+def version_key(version):
+    run_id, run_attempt = version.split("-", 1)
+    return (int(run_id), int(run_attempt))
+
+
+def list_build_objects():
+    objects = []
+    token = None
+    while True:
+        cmd = [
+            "aws",
+            "s3api",
+            "list-objects-v2",
+            "--bucket",
+            BUCKET,
+            "--prefix",
+            "builds/",
+            "--output",
+            "json",
+        ]
+        if token is not None:
+            cmd.extend(["--continuation-token", token])
+        page = json.loads(subprocess.check_output(cmd, text=True))
+        objects.extend(page.get("Contents", []))
+        if not page.get("IsTruncated"):
+            return objects
+        token = page["NextContinuationToken"]
+
+
+def prune_images(apply, keep=DEFAULT_KEEP_BUILDS):
     """Apply only while holding the image workflow's concurrency group."""
+    if keep < 1:
+        raise ValueError(f"keep must be at least 1, got {keep}")
     catalog = tomllib.loads(
         subprocess.check_output(
             [
@@ -130,29 +162,33 @@ def prune_images(apply):
             check=True,
         )
         current.add(match[1])
-    listing = json.loads(
-        subprocess.check_output(
-            [
-                "aws",
-                "s3api",
-                "list-objects-v2",
-                "--bucket",
-                BUCKET,
-                "--prefix",
-                "builds/",
-                "--output",
-                "json",
-            ],
-            text=True,
-        )
+    listing = list_build_objects()
+    all_versions = sorted(
+        {
+            match[1]
+            for obj in listing
+            if (match := build_key.fullmatch(obj["Key"]))
+        },
+        key=version_key,
+        reverse=True,
     )
+    retained = set(current)
+    for version in all_versions:
+        if len(retained) >= keep:
+            break
+        retained.add(version)
     obsolete = [
         obj
-        for obj in listing.get("Contents", [])
-        if (match := build_key.fullmatch(obj["Key"])) and match[1] not in current
+        for obj in listing
+        if (match := build_key.fullmatch(obj["Key"])) and match[1] not in retained
     ]
-    versions = sorted({build_key.fullmatch(obj["Key"])[1] for obj in obsolete})
-    print(f"Keeping catalog builds: {', '.join(sorted(current))}")
+    versions = sorted(
+        {build_key.fullmatch(obj["Key"])[1] for obj in obsolete},
+        key=version_key,
+    )
+    kept_sorted = sorted(retained, key=version_key)
+    print(f"Keeping catalog builds: {', '.join(sorted(current, key=version_key))}")
+    print(f"Retaining latest builds ({len(kept_sorted)}): {', '.join(kept_sorted)}")
     for version in versions:
         print(f"Superseded build: builds/{version}/")
     if apply:
@@ -192,8 +228,8 @@ def prune_images(apply):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write(
                 message
-                + "\n\nKept catalog builds: "
-                + ", ".join(sorted(current))
+                + "\n\nRetained builds: "
+                + ", ".join(kept_sorted)
                 + "\n"
             )
 
@@ -208,10 +244,11 @@ if __name__ == "__main__":
     catalog.add_argument("directory", type=Path)
     prune = commands.add_parser("prune")
     prune.add_argument("--apply", action="store_true")
+    prune.add_argument("--keep", type=int, default=DEFAULT_KEEP_BUILDS)
     args = parser.parse_args()
     if args.command == "image":
         publish_image(args.profile, args.path)
     elif args.command == "catalog":
         publish_catalog(args.directory)
     else:
-        prune_images(args.apply)
+        prune_images(args.apply, args.keep)

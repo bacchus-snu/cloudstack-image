@@ -181,6 +181,10 @@ chmod 755 "$ROOT_DIR/usr/sbin/policy-rc.d"
 
 export DEBIAN_FRONTEND=noninteractive SYSTEMD_OFFLINE=1
 chroot "$ROOT_DIR" apt-get update --error-on=any
+chroot "$ROOT_DIR" apt-get -y \
+  -o Dpkg::Options::=--force-confdef \
+  -o Dpkg::Options::=--force-confold \
+  upgrade --with-new-pkgs
 chroot "$ROOT_DIR" apt-get install -y --no-install-recommends \
   "linux-modules-nvidia-${DRIVER}-server${DRIVER_SUFFIX}-generic" \
   "nvidia-headless-no-dkms-${DRIVER}-server${DRIVER_SUFFIX}" \
