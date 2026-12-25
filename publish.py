@@ -63,6 +63,9 @@ def publish_image(profile, path):
         "checksum": f"{{SHA-256}}{digest}",
         "ostype": "Other Ubuntu (64-bit)",
         "user": "ubuntu",
+        # the image profile: cd-manifests' compute catalog maps it to the GPU
+        # types the template runs on, which the sync job tags it with
+        "gpu_image": profile,
     }
     (path.parent / f"{profile}.json").write_text(json.dumps(entry, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:

@@ -6,7 +6,7 @@ PROFILE=${1:?Usage: deploy.sh a100|gtx1080 DEST}
 DEST=${2:?Usage: deploy.sh a100|gtx1080 DEST}
 case "$PROFILE" in
   a100)
-    DRIVER=615
+    DRIVER=620
     DRIVER_FLAVOR=open
     ;;
   gtx1080)
