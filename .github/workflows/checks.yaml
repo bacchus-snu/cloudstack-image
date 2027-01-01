@@ -24,5 +24,7 @@ jobs:
           done
           shellcheck build_image.sh deploy.sh dcgm-counters.sh driver-version.sh guest/gpu-present guest/snucse-banner.sh \
             install-guest.sh retrofit/retrofit.sh retrofit/run.sh retrofit/deliver.sh retrofit/metrics-token
-          python3 -m py_compile publish.py guest/gpu-processes retrofit/make.py
+          # compiled in memory: the checkout is what the tests read, and it gains no file
+          python3 -c 'import sys; [compile(open(name, "rb").read(), name, "exec") for name in sys.argv[1:]]' \
+            publish.py guest/gpu-processes retrofit/make.py
           python3 -m unittest discover tests

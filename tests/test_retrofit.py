@@ -1754,7 +1754,7 @@ class MakerTest(unittest.TestCase):
 
     def test_carries_the_files_of_this_repository(self):
         _, script = self.make(self.checkout(f"    return {FRAGMENT!r}\n"))
-        for name in ("install-guest.sh", "dcgm-counters.sh", *(f"guest/{path.name}" for path in GUEST.iterdir())):
+        for name in ("install-guest.sh", "dcgm-counters.sh", *(f"guest/{path.name}" for path in GUEST.iterdir() if path.is_file())):
             self.assertEqual(self.embedded(script, name), (ROOT / name).read_text())
         self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
         self.assertNotRegex(script, r"@[A-Z_]+@")
