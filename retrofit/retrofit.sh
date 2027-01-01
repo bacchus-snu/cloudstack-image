@@ -60,6 +60,8 @@ CHANGED=()  # paths whose content or mode changes
 TO_ENABLE=()
 PENDING=()  # services to restart
 REASONS=()  # why nothing may be changed
+GPU_WORK=    # the processes on a GPU that this run leaves running
+WORK_RECORDED=
 SAVED=()    # paths that put_back can put back
 CREATED=()  # of these, the paths that did not exist
 MADE=()     # directories that did not exist, the outer before the inner
@@ -132,9 +134,21 @@ this_is_our_image() {
     refuse "not an instance of our GPU images: no package datacenter-gpu-manager-exporter"
 }
 
-# A reload of systemd can take the GPU from running containers, and the exporter's restart and the collector touch it.
-gpu_is_idle() {
-  local answer work
+in_our_namespaces() { # PROCESS: it shares the process and the control group namespace of the instance's first process
+  local kind ours theirs
+  for kind in pid cgroup; do
+    ours=$(readlink "$ROOT/proc/1/ns/$kind" 2>/dev/null) || return 1
+    theirs=$(readlink "$ROOT/proc/$1/ns/$kind" 2>/dev/null) || return 1
+    [[ -n $ours && $ours == "$theirs" ]] || return 1
+  done
+}
+
+# A reload of systemd can take the GPU from the processes of a container: their access is a rule that the
+# container's maker added and systemd does not know. Work in the instance's own namespaces has no such rule and
+# goes on; the exporter's restart and the collector only read the cards. GPU_WORK names that work.
+gpu_work_is_in_the_open() {
+  local answer work process contained=
+  GPU_WORK=
   sh "$WORK/source/guest/gpu-present" "$ROOT/sys/bus/pci/devices" || return 0
   if ! answer=$(timeout -k 10 60 nvidia-smi -q -x 2>&1); then
     refuse "nvidia-smi fails: $(first_line "$answer"). If the driver was upgraded, the instance needs a reboot first"
@@ -146,9 +160,28 @@ gpu_is_idle() {
       /<processes>/ { running = 1 }
       /<\/processes>/ { running = 0 }
       running && /<pid>/ { gsub(/[^0-9]/, ""); print }
-    ' <<<"${answer//></>$'\n'<}" | sort -nu | tr '\n' ' ')
-    [[ -z $work ]] || refuse "GPU work runs, processes: $work"
+    ' <<<"${answer//></>$'\n'<}" | sort -nu)
+    for process in $work; do
+      # one that ended since the answer is no work
+      [[ -e $ROOT/proc/$process ]] || continue
+      if in_our_namespaces "$process"; then
+        GPU_WORK+="$process "
+      else
+        contained+="$process "
+      fi
+    done
+    [[ -z $contained ]] ||
+      refuse "GPU work runs in a container or in namespaces of its own, processes: $contained"
   fi
+}
+
+print_work() {
+  [[ -z $GPU_WORK ]] || say "note     GPU work runs and is left running, processes: $GPU_WORK"
+}
+
+record_work() { # once for each set of processes
+  [[ -z $GPU_WORK || $GPU_WORK == "$WORK_RECORDED" ]] || record "GPU work runs and is left running, processes: $GPU_WORK"
+  WORK_RECORDED=$GPU_WORK
 }
 
 runtime() { PATH=$RUNTIME_PATH type -P "$1"; } # PROGRAM: where a container runtime's client is
@@ -612,7 +645,7 @@ EOF
 
 # Every reason to leave an instance alone that has something to change.
 guards() {
-  gpu_is_idle
+  gpu_work_is_in_the_open
   no_containers_run
   package_system_is_unlocked
   package_system_is_whole
@@ -878,7 +911,7 @@ process_triggers() {
     record "packages: $(triggers_hint)"
     return 1
   fi
-  gpu_is_idle
+  gpu_work_is_in_the_open
   no_containers_run
   package_system_is_unlocked
   if refused; then
@@ -1062,7 +1095,7 @@ install_files() {
   local service
   STEP="installing files"
   installer install-live >"$WORK/written"
-  # a reload is not free, see gpu_is_idle
+  # a reload is not free, see gpu_work_is_in_the_open
   # a run that was cut off may not have told systemd of what it saved
   if units_among ${SAVED[@]+"${SAVED[@]}"}; then
     reload_systemd
@@ -1353,7 +1386,7 @@ check() {
       say "package  remove ${INSTALLING[*]}, which a run that was cut off left half installed"
     ((${#TRIGGERED[@]} == 0)) ||
       say "package  process the pending triggers of ${TRIGGERED[*]}, which a run that was cut off left"
-    gpu_is_idle
+    gpu_work_is_in_the_open
     no_containers_run
     package_system_is_unlocked
   else
@@ -1368,6 +1401,7 @@ check() {
     say "check: apply would change nothing and refuse"
     exit 10
   fi
+  print_work
   if [[ -z $cut_off ]] && nothing_to_do; then
     say "check: nothing to change"
     exit 0
@@ -1423,11 +1457,12 @@ apply() {
   local service path
   local -a settled=()
   if was_cut_off; then
-    gpu_is_idle
+    gpu_work_is_in_the_open
     no_containers_run
     package_system_is_unlocked
     stop_if_refused
     begin
+    record_work
     PHASE=removing
     ((${#INSTALLING[@]} == 0)) ||
       record "removing ${INSTALLING[*]}, which a run that was cut off left half installed"
@@ -1456,7 +1491,7 @@ apply() {
   fi
   # the download can have taken minutes
   if ((${#MISSING[@]})); then
-    gpu_is_idle
+    gpu_work_is_in_the_open
     no_containers_run
     package_system_is_unlocked
     package_system_is_whole
@@ -1464,6 +1499,7 @@ apply() {
   fi
 
   begin
+  record_work
   forget_list
   if [[ -f $ROOT$STATE/pending ]]; then
     mapfile -t OWED <"$ROOT$STATE/pending"

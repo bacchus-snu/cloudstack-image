@@ -670,20 +670,70 @@ class RefusalTest(InstanceTest):
 
 
 class WorkTest(InstanceTest):
-    """Nothing is touched while GPU work or a container runs, or while nobody can tell."""
+    """Work on a GPU in the instance's own namespaces is left running. Nothing is touched while GPU work runs in
+    a container or in namespaces of its own, while any container runs, or while nobody can tell."""
 
-    def test_processes_on_a_gpu(self):
+    OURS = {"pid": "pid:[4026531836]", "cgroup": "cgroup:[4026531835]"}
+
+    def process(self, number, **namespaces):
+        """A process with the namespaces of the first one, but for those given; None: it has no such link."""
+        directory = self.root / f"proc/{number}/ns"
+        directory.mkdir(parents=True, exist_ok=True)
+        for kind, ours in self.OURS.items():
+            link = directory / kind
+            if link.is_symlink():
+                link.unlink()
+            target = namespaces.get(kind, ours)
+            if target is not None:
+                link.symlink_to(target)
+
+    def test_processes_on_a_gpu_in_the_open_are_left_running(self):
+        self.process(1)
+        self.process(4711)
         for kind in ("C", "G", "C+G", "M+C"):
             for cards in (
                 [(PROCESS.format(4711, kind), ACCOUNTED.format(99))],
                 [("", ACCOUNTED.format(99)), (PROCESS.format(4711, kind), "")],
             ):
                 self.set(answers={"nvidia-smi": [0, smi(*cards)]})
-                self.assert_refused("GPU work runs, processes: 4711 \n")
+                result = self.run_script("check")
+                self.assertEqual(result.returncode, CHANGES, result.stdout)
+                self.assertIn("note     GPU work runs and is left running, processes: 4711 \n", result.stdout)
+                self.assertTrue(result.stdout.endswith("check: apply would make these changes\n"))
+                self.assert_read_only()
+        result = self.assert_applies()
+        self.assertEqual(result.stdout.count("GPU work runs and is left running, processes: 4711 \n"), 1)
+        self.assertIn("GPU work runs and is left running, processes: 4711", self.record())
+        self.assertTrue(result.stdout.endswith("apply: done\n"))
+
+    def test_processes_on_a_gpu_in_a_container(self):
+        """One process in namespaces of its own is enough, whatever made them."""
+        self.process(1)
+        self.process(4712)
+        for namespaces in ({"pid": "pid:[4026532201]"}, {"cgroup": "cgroup:[4026532203]"}, {"pid": None}, {"cgroup": None}):
+            self.process(4711, **namespaces)
+            for cards in (
+                [(PROCESS.format(4711, "C"), ACCOUNTED.format(99))],
+                [(PROCESS.format(4712, "C"), ""), (PROCESS.format(4711, "C"), "")],
+            ):
+                self.set(answers={"nvidia-smi": [0, smi(*cards)]})
+                self.assert_refused("GPU work runs in a container or in namespaces of its own, processes: 4711 \n")
         # and in one line, as older drivers and a log's filter may have it
         self.set(answers={"nvidia-smi": [0, "".join(smi((PROCESS.format(4711, "C"), ACCOUNTED.format(99))).split())
                                          .replace("<gpuid", "<gpu id")]})
-        self.assert_refused("GPU work runs, processes: 4711 \n")
+        self.assert_refused("GPU work runs in a container or in namespaces of its own, processes: 4711 \n")
+
+    def test_the_first_process_without_its_namespaces_to_compare(self):
+        self.process(4711)
+        self.set(answers={"nvidia-smi": [0, smi((PROCESS.format(4711, "C"), ""))]})
+        self.assert_refused("GPU work runs in a container or in namespaces of its own, processes: 4711 \n")
+
+    def test_a_listed_process_that_has_ended_is_no_work(self):
+        self.process(1)
+        self.set(answers={"nvidia-smi": [0, smi((PROCESS.format(4711, "C"), ""))]})
+        result = self.run_script("check")
+        self.assertEqual(result.returncode, CHANGES, result.stdout)
+        self.assertNotIn("GPU work", result.stdout)
 
     def test_work_that_has_ended_is_no_work(self):
         """The collector turns accounting on, and from then on the cards keep a list of it."""
