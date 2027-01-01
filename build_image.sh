@@ -13,6 +13,8 @@ CUDA_KEYRING=cuda-keyring_1.1-1_all.deb
 DCGM_EXPORTER_VERSION=4.8.4.3955-1
 VMAGENT_VERSION=v1.156.0
 DRIVER_FLAVOR=open
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+GUEST_DIR="$SCRIPT_DIR/guest"
 
 while (($#)); do
   case "$1" in
@@ -26,6 +28,14 @@ while (($#)); do
       ;;
     --driver)
       DRIVER="$2"
+      shift 2
+      ;;
+    --display)
+      IMAGE_DISPLAY="$2"
+      shift 2
+      ;;
+    --driver-file)
+      DRIVER_FILE="$2"
       shift 2
       ;;
     --driver-flavor)
@@ -58,6 +68,8 @@ done
 : "${SOURCE:?--source is required}"
 : "${DEST:?--dest is required}"
 : "${DRIVER:?--driver is required}"
+: "${IMAGE_DISPLAY:?--display is required}"
+: "${DRIVER_FILE:?--driver-file is required}"
 
 if ((EUID != 0)); then
   echo "Run this script as root." >&2
@@ -84,6 +96,7 @@ if [[ -z ${CUDA_REPO:-} ]]; then
 fi
 
 DEST=$(realpath -m "$DEST")
+DRIVER_FILE=$(realpath -m "$DRIVER_FILE")
 mkdir -p "$(dirname "$DEST")"
 WORK_DIR=$(mktemp -d)
 ROOT_DIR="$WORK_DIR/root"
@@ -114,32 +127,6 @@ wget --no-verbose -O "${VMUTILS}_checksums.txt" "$VMUTILS_URL/${VMUTILS}_checksu
 awk -v name="$VMUTILS.tar.gz" '$2 == name || $2 == "*" name { print; found=1 } END { if (!found) exit 1 }' "${VMUTILS}_checksums.txt" >vmutils.sha256
 sha256sum -c vmutils.sha256
 tar -xzf "$VMUTILS.tar.gz" --no-same-owner vmagent-prod
-
-VMAGENT_SCRAPE='global:
-  scrape_interval: 30s
-scrape_configs:
-  - job_name: dcgm-exporter
-    static_configs:
-      - targets: [localhost:9400]
-'
-# shellcheck disable=SC2016
-VMAGENT_UNIT='[Unit]
-Description=vmagent
-Wants=network-online.target
-After=network-online.target nvidia-dcgm-exporter.service
-ConditionPathExists=/etc/default/vmagent
-
-[Service]
-User=vmagent
-EnvironmentFile=/etc/default/vmagent
-ExecStart=/usr/local/bin/vmagent -promscrape.config=/etc/vmagent/scrape.yml -remoteWrite.tmpDataPath=/var/lib/vmagent -httpListenAddr=127.0.0.1:8429 $VMAGENT_ARGS
-StateDirectory=vmagent
-Restart=always
-RestartSec=10s
-
-[Install]
-WantedBy=multi-user.target
-'
 
 # The NVIDIA kernel module and the driver's user space must be the same
 # version, and a new module only loads at boot. Updating either while the VM
@@ -178,6 +165,23 @@ rm "$ROOT_DIR/etc/resolv.conf"
 cp -L /etc/resolv.conf "$ROOT_DIR/etc/resolv.conf"
 printf '#!/bin/sh\nexit 101\n' >"$ROOT_DIR/usr/sbin/policy-rc.d"
 chmod 755 "$ROOT_DIR/usr/sbin/policy-rc.d"
+# Maintainer scripts ask uname for the running kernel and rebuild its
+# initramfs; here that is the build host's kernel, which the image does not
+# have. Until the image is finished, uname -r names the image's newest kernel.
+UNAME=$(chroot "$ROOT_DIR" readlink -f /usr/bin/uname)
+chroot "$ROOT_DIR" dpkg-divert --quiet --local --rename --divert /usr/bin/uname.distrib --add /usr/bin/uname
+if [[ $UNAME == /usr/bin/uname ]]; then
+  UNAME=/usr/bin/uname.distrib
+fi
+cat >"$ROOT_DIR/usr/bin/uname" <<EOF
+#!/bin/sh
+if [ "\$*" = -r ]; then
+  linux-version list | linux-version sort | tail -n 1
+else
+  exec $UNAME "\$@"
+fi
+EOF
+chmod 755 "$ROOT_DIR/usr/bin/uname"
 
 export DEBIAN_FRONTEND=noninteractive SYSTEMD_OFFLINE=1
 chroot "$ROOT_DIR" apt-get update --error-on=any
@@ -188,7 +192,21 @@ chroot "$ROOT_DIR" apt-get -y \
 chroot "$ROOT_DIR" apt-get install -y --no-install-recommends \
   "linux-modules-nvidia-${DRIVER}-server${DRIVER_SUFFIX}-generic" \
   "nvidia-headless-no-dkms-${DRIVER}-server${DRIVER_SUFFIX}" \
-  "nvidia-utils-${DRIVER}-server"
+  "nvidia-utils-${DRIVER}-server" \
+  prometheus-node-exporter python3-pynvml zsh-common
+# shellcheck disable=SC2016 # ${...} is dpkg-query's format, not the shell's
+chroot "$ROOT_DIR" dpkg-query -W -f='${source:Upstream-Version}\n' \
+  "nvidia-utils-${DRIVER}-server" >driver-version
+# The kernel's own hook rewrites the boot loader's configuration, but not
+# where it takes the build host for a container. The image must boot the
+# kernel that has the driver's modules, and at the user space's version: the
+# archive can hold the two at different versions for a while.
+chroot "$ROOT_DIR" update-grub
+BOOT_KERNEL=$(grep -m 1 -oE 'vmlinuz-[^ ]+' "$ROOT_DIR/boot/grub/grub.cfg")
+chroot "$ROOT_DIR" find "/usr/lib/modules/${BOOT_KERNEL#vmlinuz-}" -name 'nvidia.ko*' \
+  -exec modinfo -F version {} + >module-versions
+# shellcheck disable=SC2046 # one argument per module
+"$SCRIPT_DIR/driver-version.sh" "$DRIVER" "$(<driver-version)" $(<module-versions)
 install -m 644 cuda-keyring.deb "$ROOT_DIR/tmp/cuda-keyring.deb"
 chroot "$ROOT_DIR" dpkg -i /tmp/cuda-keyring.deb
 rm "$ROOT_DIR/tmp/cuda-keyring.deb"
@@ -204,19 +222,31 @@ chroot "$ROOT_DIR" dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
   awk '$1 == "ii" { print $2 }' >dcgm-packages
 chroot "$ROOT_DIR" xargs apt-mark hold <dcgm-packages
 install -m 755 vmagent-prod "$ROOT_DIR/usr/local/bin/vmagent"
-mkdir -p "$ROOT_DIR/etc/vmagent"
-printf '%s' "$VMAGENT_SCRAPE" >"$ROOT_DIR/etc/vmagent/scrape.yml"
-printf '%s' "$VMAGENT_UNIT" >"$ROOT_DIR/etc/systemd/system/vmagent.service"
 printf '%s' "$UNATTENDED_UPGRADES" >"$ROOT_DIR/etc/apt/apt.conf.d/51nvidia-unattended-upgrades"
+
+# zsh-common is installed above so that the installer edits its conffile: a file
+# that existed before the package would make apt stop to ask about it.
+"$SCRIPT_DIR/install-guest.sh" install "$ROOT_DIR" "$WORK_DIR/guest" "$IMAGE_DISPLAY" >installed
+# what the check of the finished disk compares: pairs of source and path in the image
+INSTALLED=()
+while read -r mode _ path; do
+  if [[ $mode != append ]]; then
+    INSTALLED+=("$WORK_DIR/guest$path" "$path")
+  fi
+done <installed
+
 chroot "$ROOT_DIR" useradd --system --no-create-home --shell /usr/sbin/nologin vmagent
-chroot "$ROOT_DIR" systemctl enable nvidia-dcgm.service nvidia-dcgm-exporter.service vmagent.service
+chroot "$ROOT_DIR" systemctl enable nvidia-dcgm.service nvidia-dcgm-exporter.service \
+  prometheus-node-exporter.service gpu-processes.service vmagent.service
 chroot "$ROOT_DIR" apt-get clean
 chroot "$ROOT_DIR" cloud-init clean --logs
 truncate -s 0 "$ROOT_DIR/etc/machine-id"
+rm "$ROOT_DIR/usr/bin/uname"
+chroot "$ROOT_DIR" dpkg-divert --quiet --local --rename --remove /usr/bin/uname
 rm "$ROOT_DIR/usr/sbin/policy-rc.d" "$ROOT_DIR/etc/resolv.conf"
 cp -a resolv.conf "$ROOT_DIR/etc/resolv.conf"
-# Files written above without fsync (vmagent, its config and unit) may still be
-# only in the page cache; unmounting alone has left them empty in the image.
+# Files written above without fsync may still be only in the page cache;
+# unmounting alone has left them empty in the image.
 sync --file-system "$ROOT_DIR"
 fstrim "$ROOT_DIR"
 umount -R "$ROOT_DIR"
@@ -239,18 +269,22 @@ LOOP_DEVICE=
 LOOP_DEVICE=$(losetup --find --show --partscan "$WORK_DIR/work.raw")
 udevadm settle --timeout=30
 mount -o ro "${LOOP_DEVICE}p1" "$ROOT_DIR"
-for file in usr/local/bin/vmagent etc/vmagent/scrape.yml etc/systemd/system/vmagent.service; do
-  if [[ ! -s $ROOT_DIR/$file ]]; then
-    echo "/$file is empty in the image" >&2
-    exit 1
-  fi
-done
 cmp vmagent-prod "$ROOT_DIR/usr/local/bin/vmagent"
+if [[ -e $ROOT_DIR/usr/bin/uname.distrib || -e $ROOT_DIR/usr/sbin/policy-rc.d ]] ||
+  grep -qs linux-version "$ROOT_DIR/usr/bin/uname"; then
+  echo "The image still holds the build's stand-ins." >&2
+  exit 1
+fi
+for ((i = 0; i < ${#INSTALLED[@]}; i += 2)); do
+  cmp "${INSTALLED[i]}" "$ROOT_DIR${INSTALLED[i + 1]}"
+done
+tail -n 1 "$GUEST_DIR/zprofile" | grep -qxFf - "$ROOT_DIR/etc/zsh/zprofile"
 umount "$ROOT_DIR"
 losetup --detach "$LOOP_DEVICE"
 LOOP_DEVICE=
 
 qemu-img convert -f raw -O qcow2 -c work.raw "$DEST"
 qemu-img check "$DEST"
+install -m 644 driver-version "$DRIVER_FILE"
 cd "$(dirname "$DEST")"
 sha256sum "$(basename "$DEST")" >"$DEST.sha256"

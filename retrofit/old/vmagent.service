@@ -1,0 +1,16 @@
+[Unit]
+Description=vmagent
+Wants=network-online.target
+After=network-online.target nvidia-dcgm-exporter.service
+ConditionPathExists=/etc/default/vmagent
+
+[Service]
+User=vmagent
+EnvironmentFile=/etc/default/vmagent
+ExecStart=/usr/local/bin/vmagent -promscrape.config=/etc/vmagent/scrape.yml -remoteWrite.tmpDataPath=/var/lib/vmagent -httpListenAddr=127.0.0.1:8429 $VMAGENT_ARGS
+StateDirectory=vmagent
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

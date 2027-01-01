@@ -1,22 +1,31 @@
 name: Build and publish images
 
+# Only what an image is made of builds one; checks.yaml runs on every change.
 on:
   push:
     branches: [main]
     paths:
-      - .github/**
+      - .github/workflows/images.yaml
       - build_image.sh
+      - install-guest.sh
       - deploy.sh
       - publish.py
+      - dcgm-counters.sh
+      - driver-version.sh
+      - guest/**
   pull_request:
     paths:
-      - .github/**
+      - .github/workflows/images.yaml
       - build_image.sh
+      - install-guest.sh
       - deploy.sh
       - publish.py
+      - dcgm-counters.sh
+      - driver-version.sh
+      - guest/**
   schedule:
-    # Weekly rebuild: Monday 03:00 KST (Sunday 18:00 UTC)
-    - cron: '0 18 * * 0'
+    # Monthly rebuild: the 1st, 09:17 KST (00:17 UTC), off the hour because scheduled runs queue up there
+    - cron: '17 0 1 * *'
   workflow_dispatch:
     inputs:
       cleanup_only:
@@ -35,21 +44,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # one version for the run, so that both images carry the same date
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        run: echo "version=$(TZ=Asia/Seoul date +%Y%m%d)-r$GITHUB_RUN_NUMBER" >>"$GITHUB_OUTPUT"
+
+  checks:
+    if: ${{ !inputs.cleanup_only }}
+    uses: ./.github/workflows/checks.yaml
+
   build:
+    needs: [version, checks]
     if: ${{ !inputs.cleanup_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        profile: [a100, gtx1080]
+        profile: [nvidia-620, nvidia-580]
     steps:
       - uses: actions/checkout@v4
-      - name: Check scripts
-        run: |
-          bash -n build_image.sh deploy.sh
-          shellcheck build_image.sh deploy.sh
-          python3 -m py_compile publish.py
       - name: Install image tools
         run: |
           sudo apt-get update
@@ -58,14 +77,15 @@ jobs:
       - name: Build qcow2
         env:
           PROFILE: ${{ matrix.profile }}
+          IMAGE_VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir -p out
-          sudo ./deploy.sh "$PROFILE" "out/bacchus-ubuntu-26.04-$PROFILE.qcow2"
+          sudo IMAGE_VERSION="$IMAGE_VERSION" ./deploy.sh "$PROFILE" "out/bacchus-ubuntu-26.04-$PROFILE.qcow2"
       - name: Publish image
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           PROFILE: ${{ matrix.profile }}
-          IMAGE_VERSION: ${{ github.run_id }}-${{ github.run_attempt }}
+          IMAGE_VERSION: ${{ needs.version.outputs.version }}
           AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ vars.S3_REGION }}
@@ -85,7 +105,7 @@ jobs:
 
   catalog:
     if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (needs.build.result == 'success' || inputs.cleanup_only)
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -99,7 +119,7 @@ jobs:
       - name: Publish template catalog and purge superseded builds
         env:
           CLEANUP_ONLY: ${{ inputs.cleanup_only }}
-          IMAGE_VERSION: ${{ github.run_id }}-${{ github.run_attempt }}
+          IMAGE_VERSION: ${{ needs.version.outputs.version }}
           AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ vars.S3_REGION }}

@@ -1,0 +1,28 @@
+name: Check scripts and run the tests
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check scripts
+        run: |
+          for script in build_image.sh deploy.sh install-guest.sh retrofit/retrofit.sh retrofit/run.sh; do
+            bash -n "$script"
+          done
+          for script in dcgm-counters.sh driver-version.sh guest/gpu-present guest/snucse-banner guest/snucse-banner.sh retrofit/deliver.sh retrofit/metrics-token; do
+            sh -n "$script"
+          done
+          shellcheck build_image.sh deploy.sh dcgm-counters.sh driver-version.sh guest/gpu-present guest/snucse-banner.sh \
+            install-guest.sh retrofit/retrofit.sh retrofit/run.sh retrofit/deliver.sh retrofit/metrics-token
+          python3 -m py_compile publish.py guest/gpu-processes retrofit/make.py
+          python3 -m unittest discover tests
