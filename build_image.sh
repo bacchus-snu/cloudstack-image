@@ -203,10 +203,11 @@ chroot "$ROOT_DIR" dpkg-query -W -f='${source:Upstream-Version}\n' \
 # archive can hold the two at different versions for a while.
 chroot "$ROOT_DIR" update-grub
 BOOT_KERNEL=$(grep -m 1 -oE 'vmlinuz-[^ ]+' "$ROOT_DIR/boot/grub/grub.cfg")
-chroot "$ROOT_DIR" find "/usr/lib/modules/${BOOT_KERNEL#vmlinuz-}" -name 'nvidia.ko*' \
-  -exec modinfo -F version {} + >module-versions
-# shellcheck disable=SC2046 # one argument per module
-"$SCRIPT_DIR/driver-version.sh" "$DRIVER" "$(<driver-version)" $(<module-versions)
+# The module that this kernel loads under the name nvidia, as its module index
+# resolves it: files named after the module are not all modules.
+MODULE_VERSION=$(chroot "$ROOT_DIR" modinfo -k "${BOOT_KERNEL#vmlinuz-}" -F version nvidia) || MODULE_VERSION=
+# shellcheck disable=SC2086 # no argument when the kernel has no such module
+"$SCRIPT_DIR/driver-version.sh" "$DRIVER" "$(<driver-version)" $MODULE_VERSION
 install -m 644 cuda-keyring.deb "$ROOT_DIR/tmp/cuda-keyring.deb"
 chroot "$ROOT_DIR" dpkg -i /tmp/cuda-keyring.deb
 rm "$ROOT_DIR/tmp/cuda-keyring.deb"

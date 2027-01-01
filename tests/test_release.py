@@ -1,5 +1,7 @@
+import os
 import re
 import subprocess
+import tempfile
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -8,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = (ROOT / ".github/workflows/images.yaml").read_text()
 CHECKS = (ROOT / ".github/workflows/checks.yaml").read_text()
 DEPLOY = (ROOT / "deploy.sh").read_text()
+BUILD = (ROOT / "build_image.sh").read_text()
 
 
 class PublishingTest(unittest.TestCase):
@@ -115,6 +118,47 @@ class DriverVersionTest(unittest.TestCase):
 
     def test_no_kernel_module(self):
         result = self.check("620", "620.70.10")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no NVIDIA module", result.stderr)
+
+    def build_check(self, modules, user_space="580.196.11"):
+        """Runs the build's own lines, from the kernel it boots to the comparison, over a root whose
+        kernels resolve the name nvidia to the given versions (kernel -> version)."""
+        lines = re.search(r'^BOOT_KERNEL=.*?^"\$SCRIPT_DIR/driver-version\.sh".*?$', BUILD, re.M | re.S).group()
+        with tempfile.TemporaryDirectory() as directory:
+            root, fakes = Path(directory) / "root", Path(directory) / "bin"
+            (root / "boot/grub").mkdir(parents=True)
+            fakes.mkdir()
+            (root / "boot/grub/grub.cfg").write_text(
+                "\tlinux\t/boot/vmlinuz-7.0.0-56-generic root=LABEL=x ro\n"
+                "\tlinux\t/boot/vmlinuz-7.0.0-48-generic root=LABEL=x ro\n"
+            )
+            (Path(directory) / "driver-version").write_text(f"{user_space}\n")
+            (fakes / "chroot").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+            known = "".join(f'  "{kernel} nvidia") echo {version} ;;\n' for kernel, version in modules.items())
+            (fakes / "modinfo").write_text(
+                '#!/bin/sh\n[ "$1" = -k ] && [ "$3 $4" = "-F version" ] || { echo "modinfo: unexpected $*" >&2; exit 2; }\n'
+                f'case "$2 $5" in\n{known}  *) echo "modinfo: ERROR: Module $5 not found." >&2; exit 1 ;;\nesac\n'
+            )
+            for fake in fakes.iterdir():
+                fake.chmod(0o755)
+            script = f"set -euo pipefail\ncd {directory}\nSCRIPT_DIR={ROOT} ROOT_DIR={root} DRIVER=580\n{lines}\n"
+            return subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True,
+                env={**os.environ, "PATH": f"{fakes}:{os.environ['PATH']}"},
+            )
+
+    def test_the_build_compares_the_module_of_the_kernel_it_boots(self):
+        result = self.build_check({"7.0.0-56-generic": "580.196.11", "7.0.0-48-generic": "580.126.09"})
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_the_build_fails_on_a_module_of_another_version_in_the_kernel_it_boots(self):
+        result = self.build_check({"7.0.0-56-generic": "580.126.09", "7.0.0-48-generic": "580.196.11"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("580.126.09", result.stderr)
+
+    def test_the_build_fails_when_the_kernel_it_boots_has_no_module(self):
+        result = self.build_check({"7.0.0-48-generic": "580.196.11"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("no NVIDIA module", result.stderr)
 
